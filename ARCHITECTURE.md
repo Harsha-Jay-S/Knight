@@ -1,206 +1,30 @@
-# Architecture — How Knight Maintains the Queen
+# Knight architecture
 
-## Overview
+## Proposal and verification
 
-Knight is an autonomous maintenance agent that runs as a GitHub Actions workflow. Every 6 hours, it clones the W.O.M.A.N codebase (v2 from the Queen branch), analyzes it, plans improvements, builds them, verifies with tests, and pushes the result to the `v2-maintained` tag.
+The proposal job checks out the pinned W.O.M.A.N commit. A provider run or deterministic canary produces a change in that checkout. Knight snapshots the final working tree against the pinned base using a temporary Git index. It allows at most five ordinary Python files under `woman_revamp/` and at most 300 changed lines, including deletions. Changes to tests, packaging and workflow files fail the policy check.
 
+The verification job starts in a fresh checkout of the same commit. It applies and rechecks the candidate patch, then builds the baseline and candidate wheels. Both wheels are tested away from the source tree, against the baseline tests and the same installed dependencies. An empty patch follows the verification path and records `no_change`. Provider errors, policy rejections and failed tests stop the run before a verified artifact is uploaded.
 
-## The 6-Phase Cycle
+The workflow does not have cross-repository write credentials. GitHub may disable inactivity-bound schedules for public repositories. A successful manual dispatch proves the workflow can run. Check Actions separately for a successful scheduled event.
 
-### Phase 0: Pre-flight Health Check
+## Promote a reviewed candidate
 
-```bash
-ls *.py
-ls tests/
-python -c "import woman_revamp"
-python -m pytest --version
-```
+Use an authenticated operator checkout of W.O.M.A.N. Review the patch and choose a successful provider run from Knight's trusted default-branch workflow. Use canary artifacts only for a rehearsal against a disposable destination. Run these checks before moving the compatibility tag:
 
-Before any AI runs, the Knight validates repo structure and dependencies. This catches broken checkouts, missing files, and import failures early — so the AI never runs against a broken baseline.
+1. Download the run's `verified-candidate` artifact. Confirm its run ID, `mode: provider`, `outcome: candidate_passed`, and base commit against the workflow's source. Confirm the release you intend to maintain still uses that base. Check the patch's SHA-256 against `verification.json`.
+2. Apply the patch to a clean checkout of that base with `python3 scripts/candidate.py verify <woman-checkout> <base-sha> <patch>` from Knight. Compare its resulting tree ID to `verification.json`. Commit in the W.O.M.A.N checkout and record the exact candidate commit SHA.
+3. Query the exact lightweight tag with `git ls-remote --refs origin refs/tags/v2-maintained`. Save the old object ID as `previous`, or set it to an empty string if the tag is absent. If an old value has no immutable snapshot, fetch and preserve it under a separately named backup tag before changing the pointer. Stop on lookup or authorization errors.
+4. Use distinct immutable candidate tags for each run attempt. Set `run_id`, `run_attempt`, `candidate` and `previous` from the verified evidence. Atomically create the candidate tag and update the compatibility pointer:
 
-### Phase 1: Analyze (Baseline)
+   ```bash
+   pointer=refs/tags/v2-maintained
+   immutable="refs/tags/knight-candidate-${run_id}-${run_attempt}"
+   git push --atomic --force-with-lease="$pointer:$previous" origin \
+     "$candidate:$immutable" "$candidate:$pointer"
+   git ls-remote --refs origin "$immutable" "$pointer"
+   ```
 
-```bash
-python -m pytest tests/ -v --tb=short > /tmp/test_baseline.txt
-```
+Both refs should point at the candidate SHA. A stale lease or immutable-tag collision must leave both refs unchanged. Avoid replacing the atomic push with individual pushes. The publish command names only maintenance tags.
 
-Run the existing test suite to establish a baseline. This catches pre-existing failures and provides a reference point for later comparison. The test output is archived.
-
-### Phase 2: Plan (AI Analysis — Read Only)
-
-```bash
-opencode run --model opencode/deepseek-v4-flash-free --variant max --agent plan \
-  "$(cat maintenance-plan.yaml)
-
-   Quickly skim these key files: cli.py, engine.py, ui.py, config.py, context.py, bootstrap.py
-   Then check tests/*.py for coverage holes.
-   Do NOT read every file — focus on bug-prone and low-coverage areas.
-   Write a prioritized maintenance plan to plan.md"
-```
-
-The AI reads key source files and test files to identify bugs, coverage gaps, and tech debt. It writes `plan.md` — but does **not** modify any code (`--agent plan` restricts edits and bash by default). This phase is capped at 10 minutes. `--variant max` ensures maximum reasoning depth.
-
-### Phase 3: Build (AI Fixes)
-
-```bash
-opencode run --model opencode/deepseek-v4-flash-free --variant max \
-  "$(cat maintenance-plan.yaml)
-
-   $(cat plan.md 2>/dev/null || echo "(no plan file — proceed with maintenance-plan.yaml rules)")
-
-   BUILD ONLY — fix ONLY the issues listed in plan.md.
-   Execute the maintenance plan at plan.md.
-   Fix all identified issues. Add missing tests.
-   Improve error handling and documentation."
-```
-
-The AI executes the plan from Phase 2 — fixing bugs, adding tests, refactoring. Each change respects the rules in `maintenance-plan.yaml`:
-- No `shell=True` in subprocess calls
-- No bare `except:` clauses
-- Every new function gets a test
-- Error messages are user-friendly
-- Max 5 files and 300 lines changed per cycle
-
-This phase is also capped at 10 minutes.
-
-### Phase 4: Verify + Coverage
-
-```bash
-set -o pipefail
-# Create symlink so 'import woman_revamp' resolves to current directory
-mkdir -p /tmp/pylink
-ln -sf "$PWD" /tmp/pylink/woman_revamp
-PYTHONPATH=/tmp/pylink:$PYTHONPATH \
-  python -m pytest tests/ -v --tb=short --cov=. 2>&1 | tee /tmp/test_final.txt
-echo "--- Coverage summary ---"
-grep -E "^TOTAL|^---" /tmp/test_final.txt || echo "(no coverage line found)"
-```
-
-Run the full test suite with coverage. `tee` preserves the output for later inspection. `set -o pipefail` ensures a test failure still fails the step even though output is piped.
-
-### Phase 4b: Scope Check
-
-```bash
-CHANGED=$(git diff --name-only | wc -l)
-LINES=$(git diff --stat | tail -1 | grep -oP '\d+(?= insertions?(?!\.))' || echo 0)
-echo "Files changed: $CHANGED  |  Lines added: $LINES"
-if [ "$CHANGED" -gt 5 ]; then
-  echo ":warning: WARNING: Changed $CHANGED files (max 5 per boundaries)"
-fi
-if [ "$LINES" -gt 300 ]; then
-  echo ":warning: WARNING: Added $LINES lines (max 300 per boundaries)"
-fi
-```
-
-Check `git diff` to enforce the 5-file / 300-line boundary. Warnings are printed if exceeded — the commit still proceeds so subsequent cycles can fix the overage.
-
-**Why the symlink?** The W.O.M.A.N repo has all `.py` files at the repo root — there is no `woman_revamp/` directory. The package name comes from `pyproject.toml` via `pip install -e .`, but editable install doesn't make it importable as `woman_revamp` at test time. The symlink `/tmp/pylink/woman_revamp → $PWD` solves this.
-
-### Phase 5: Tag & Push
-
-```bash
-git add -A
-SUMMARY=$(git diff --cached --shortstat)
-git commit -m "maintenance: 2026-05-20 06:00 UTC [run:1234567890] — $SUMMARY"
-git tag -f v2-maintained
-git push --force origin refs/tags/v2-maintained
-echo "--- opencode stats ---"
-opencode stats --days 1 2>&1 || echo "(stats unavailable)"
-```
-
-One tag is pushed: `v2-maintained` — moving tag, always points to the latest cycle. Previous commits are still accessible via git reflog.
-
-
-## Why GitHub Actions (Not Docker)
-
-| Approach | Pros | Cons |
-|---|---|---|
-| **Docker (local machine)** | Full control, persistent state | Requires 24/7 uptime, uses electricity |
-| **GitHub Actions** | Free, no uptime needed, serverless | Ephemeral (fresh VM each cycle), 2000 min/month limit |
-
-GitHub Actions wins because:
-1. Your laptop can sleep
-2. It's truly free (2000 min/month)
-3. No infrastructure to maintain
-4. The ephemeral nature is a feature — every cycle starts clean
-
-
-## The Moving Tag Strategy
-
-```text
-Queen branch:  A---B---C---D---E  (v2, frozen)
-
-v2-maintained tag:
-               E---M1---M2---M3
-                       ↑
-              git tag -f v2-maintained
-              (moves each cycle)
-```
-
-- **Queen** stays frozen as v2. Never modified.
-- **v2-maintained** is a lightweight tag that moves (force-pushed) each cycle.
-- Each cycle adds one commit on top of the previous state.
-- The tag history is linear — you can always see what the Knight changed.
-
-
-## Security Model
-
-```text
-Fine-grained PAT
-├── Repos: Knight, W.O.M.A.N only
-├── Permission: Contents (write) + Metadata (read)
-└── Stored as: GH_PAT secret in Knight repo
-
-The PAT is encrypted by GitHub, injected at runtime.
-The git remote URL uses set +x guards to prevent exposure in debug logs.
-```
-
-- Token scoped to exactly 2 repos
-- Read/write on Contents only
-- No user/admin scope
-- Expires automatically (date set at creation)
-
-
-## Cross-Repo Push
-
-The Knight repo workflow pushes to the W.O.M.A.N repo using the PAT:
-
-```yaml
-- name: Push v2-maintained
-  run: |
-    set +x  # hide token from debug logs
-    git remote set-url origin \
-      https://x-access-token:${{ secrets.GH_PAT }}@github.com/Harsha-Jay-S/W.O.M.A.N.git
-    set -x  # re-enable logging
-    git push origin --force refs/tags/v2-maintained
-```
-
-The `set +x` / `set -x` guards prevent the PAT from appearing in GitHub Actions debug logs. This is the only cross-repo operation. The Knight repo never needs to read from W.O.M.A.N with elevated permissions — it only needs the clone (public) and the tag push (authenticated).
-
-
-## Rate Limit Engineering
-
-| Resource | Limit | Our Usage | Safety Margin |
-|---|---|---|---|---|
-| GitHub Actions | 2000 min/month | 1800 min/month | 10% |
-| DeepSeek Zen | 200 req/day | ~80-120 req/day (4 cycles) | 40-60% |
-
-If a rate limit is hit:
-1. The step fails with a non-zero exit code
-2. The workflow run is marked as failed
-3. No commit/tag is pushed
-4. The next scheduled run (6 hours later) retries
-
-This is intentional. The system degrades gracefully — maintaining code is never urgent.
-
-
-## Cost Breakdown
-
-| Component | Cost | Category |
-|---|---|---|
-| GitHub Actions VM | $0 | Free tier (2000 min/month) |
-| DeepSeek V4 Flash Free | $0 | OpenCode Zen free tier |
-| OpenCode CLI | $0 | Open source |
-| GitHub hosting (2 repos) | $0 | Public repos |
-| pytest + Python deps | $0 | Open source |
-| **Total** | **$0/month** | **Zero** |
+To roll back, use the promoted candidate SHA as the pointer lease and push the saved previous SHA to that pointer. For a previously absent pointer, use an empty source ref to delete just that pointer under the same lease. Retain the candidate tag and verify the resulting refs. Rollback authorization belongs to the operator.

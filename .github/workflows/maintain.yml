@@ -1,168 +1,107 @@
-name: Knight Maintains the Queen
+name: Knight verifies W.O.M.A.N candidates
 
 on:
-  # schedule:
-  #   - cron: '0 */6 * * *'
+  pull_request:
+  schedule:
+    - cron: '23 */6 * * *'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Candidate source
+        type: choice
+        options: [canary, provider]
+        default: canary
+
+permissions:
+  contents: read
+
+env:
+  # Initial qualification starts at the checked-out Queen baseline.
+  WOMAN_BASE: 6d32519e05f4a226f6f4dc1c659a27a0684111d5
+  KNIGHT_MODEL: opencode/deepseek-v4-flash-free
+  OPENCODE_VERSION: '1.19.5'
 
 jobs:
-  maintain:
+  propose:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      MODE: ${{ (github.event_name == 'schedule' || inputs.mode == 'provider') && 'provider' || 'canary' }}
     steps:
-      - name: Checkout Knight repo (config + plan files)
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
-          repository: Harsha-Jay-S/Knight
-          token: ${{ secrets.GH_PAT }}
+          persist-credentials: false
           path: knight
-
-      - name: Checkout W.O.M.A.N (v2-maintained cumulative, fallback Queen)
-        env:
-          GH_TOKEN: ${{ secrets.GH_PAT }}
-        run: |
-          git clone https://github.com/Harsha-Jay-S/W.O.M.A.N.git woman --quiet
-          cd woman
-          if git ls-remote --tags origin v2-maintained 2>/dev/null | grep -q .; then
-            git fetch origin +refs/tags/v2-maintained:refs/tags/v2-maintained
-            git checkout v2-maintained
-            echo "Baseline: v2-maintained (cumulative)"
-          else
-            git checkout Queen
-            echo "Baseline: Queen (fresh — first cycle)"
-          fi
-
-      - name: Setup Python 3.11
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
         with:
-          python-version: '3.11'
-          cache: pip
-
-      - name: Install Python dependencies
-        working-directory: woman
-        run: |
-          pip install --upgrade pip
-          pip install -e ".[test,ui]" 2>/dev/null || pip install pytest pytest-cov pytest-mock rich questionary
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+          repository: Harsha-Jay-S/W.O.M.A.N
+          ref: ${{ env.WOMAN_BASE }}
+          persist-credentials: false
+          path: woman
+      - uses: actions/setup-node@v7
+        if: env.MODE == 'provider'
         with:
-          node-version: 20
-
-      - name: Install opencode
-        run: npm install -g opencode-ai
-
-      - name: Configure opencode for DeepSeek V4 Flash Free
+          node-version: '24'
+          package-manager-cache: false
+      - name: Generate deterministic canary
+        if: env.MODE == 'canary'
         run: |
-          mkdir -p ~/.config/opencode
-          cp knight/opencode-config.json ~/.config/opencode/opencode.json
-
-      - name: Copy maintenance plan
-        run: cp knight/maintenance-plan.yaml woman/
-
-      - name: Cycle heartbeat
-        run: |
-          echo "=== Knight Cycle $(date -u '+%Y-%m-%d %H:%M UTC') ==="
-          echo "Run ID: ${{ github.run_id }}"
-
-      - name: Phase 0 — Pre-flight health check
+          printf '\n# Knight verification canary.\n' >> woman/woman_revamp/__init__.py
+      - name: Generate provider candidate
+        if: env.MODE == 'provider'
         working-directory: woman
-        run: |
-          echo "=== Pre-flight health check ==="
-          echo "--- Python files at root ---"
-          ls *.py
-          echo "--- Tests directory ---"
-          ls tests/
-          echo "--- Package import ---"
-          python -c "import woman_revamp; print('OK: woman_revamp importable')" 2>&1 || echo "WARN: not directly importable"
-          echo "--- Test runner ---"
-          python -m pytest --version
-          echo "--- Key deps ---"
-          pip list 2>/dev/null | grep -iE "pytest|rich|questionary|pytest-cov" || echo "(none found)"
-          echo "=== Pre-flight passed ==="
-
-      - name: Phase 1 — Analyze codebase
-        working-directory: woman
-        run: |
-          python -m pytest tests/ -v --tb=short > /tmp/test_baseline.txt 2>&1 || true
-          cat /tmp/test_baseline.txt
-
-      - name: Phase 2 — Plan maintenance
-        timeout-minutes: 10
-        working-directory: woman
-        run: |
-          opencode run --model opencode/deepseek-v4-flash-free --variant max --agent plan "$(cat maintenance-plan.yaml)
-
-          Quickly skim these key files for bugs and gaps:
-          cli.py, engine.py, ui.py, config.py, context.py, bootstrap.py
-          Then check tests/*.py for coverage holes.
-          Do NOT read every file — focus on bug-prone and low-coverage areas.
-
-          This directory IS the woman_revamp CLI package
-          (it was installed via pip install -e . — there is no woman_revamp/ subdirectory).
-
-          Write a prioritized maintenance plan to plan.md"
-
-      - name: Phase 3 — Build fixes
-        timeout-minutes: 10
-        working-directory: woman
-        run: |
-          opencode run --model opencode/deepseek-v4-flash-free --variant max "$(cat maintenance-plan.yaml)
-
-          $(cat plan.md 2>/dev/null || echo "(no plan file — proceed with maintenance-plan.yaml rules)")
-
-          BUILD ONLY — fix ONLY the issues listed in plan.md.
-          Do NOT add scope beyond what's in the plan.
-
-          Execute the maintenance plan at plan.md.
-          Fix all identified issues.
-          Add missing tests.
-          Improve error handling and documentation."
-
-      - name: Phase 4 — Verify with tests
-        working-directory: woman
+        timeout-minutes: 15
         run: |
           set -o pipefail
-          # woman_revamp is an implicit package (source at repo root, not in a subdirectory)
-          # Create a symlink so 'import woman_revamp' resolves to the current directory
-          mkdir -p /tmp/pylink
-          ln -sf "$PWD" /tmp/pylink/woman_revamp
-          PYTHONPATH=/tmp/pylink:$PYTHONPATH python -m pytest tests/ -v --tb=short --cov=. 2>&1 | tee /tmp/test_final.txt
-          echo "--- Coverage summary ---"
-          grep -E "^TOTAL|^---" /tmp/test_final.txt || echo "(no coverage line found)"
+          npm install -g "opencode-ai@$OPENCODE_VERSION"
+          export OPENCODE_CONFIG="$GITHUB_WORKSPACE/knight/opencode-config.json"
+          opencode --version
+          opencode run --model "$KNIGHT_MODEL" --format json \
+            "Consider one small reliability improvement to W.O.M.A.N.
+          Policy: $(cat "$GITHUB_WORKSPACE/knight/maintenance-plan.yaml")
+          Edit at most five Python files under woman_revamp. Leave the tree alone
+          if you have no high-confidence improvement." > "$RUNNER_TEMP/provider.jsonl"
+          python3 "$GITHUB_WORKSPACE/knight/scripts/check-provider.py" "$RUNNER_TEMP/provider.jsonl"
+      - name: Check scope and export patch
+        run: python3 knight/scripts/candidate.py snapshot woman "$WOMAN_BASE" candidate.patch
+      - uses: actions/upload-artifact@v7
+        with:
+          name: proposed-candidate
+          path: candidate.patch
+          if-no-files-found: error
 
-      - name: Phase 4 — Scope check
-        working-directory: woman
+  verify:
+    needs: propose
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      MODE: ${{ (github.event_name == 'schedule' || inputs.mode == 'provider') && 'provider' || 'canary' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: knight
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: Harsha-Jay-S/W.O.M.A.N
+          ref: ${{ env.WOMAN_BASE }}
+          path: woman
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v7
+        with:
+          name: proposed-candidate
+          path: candidate
+      - name: Verify candidate policy and run verification unit tests
         run: |
-          CHANGED=$(git diff --name-only | wc -l)
-          LINES=$(git diff --stat | tail -1 | grep -oP '\d+(?= insertions?(?!\.))' || echo 0)
-          echo "Files changed: $CHANGED  |  Lines added: $LINES"
-          if [ "$CHANGED" -gt 5 ]; then
-            echo ":warning: WARNING: Changed $CHANGED files (max 5 per boundaries)"
-          fi
-          if [ "$LINES" -gt 300 ]; then
-            echo ":warning: WARNING: Added $LINES lines (max 300 per boundaries)"
-          fi
-
-      - name: Phase 5 — Commit, tag, and push v2-maintained
-        working-directory: woman
-        run: |
-          git config user.name "Knight Maintenance Agent"
-          git config user.email "knight@woman-cli.dev"
-
-          if ! git diff --quiet; then
-            git add -A
-            SUMMARY=$(git diff --cached --shortstat)
-            git commit -m "maintenance: $(date -u '+%Y-%m-%d %H:%M UTC') [run:${{ github.run_id }}] — $SUMMARY"
-            echo "Changes committed"
-          else
-            echo "No changes this cycle"
-          fi
-
-          git tag -f v2-maintained
-          set +x  # hide token from debug logs
-          git remote set-url origin https://x-access-token:${{ secrets.GH_PAT }}@github.com/Harsha-Jay-S/W.O.M.A.N.git
-          set -x  # re-enable logging
-          git push origin --force refs/tags/v2-maintained
-          echo "Pushed v2-maintained  : $(git rev-parse HEAD)"
-          echo "--- opencode stats ---"
-          opencode stats --days 1 2>&1 || echo "(stats unavailable)"
+          python -m unittest discover -s knight/tests -v
+          python knight/scripts/candidate.py verify woman "$WOMAN_BASE" candidate/candidate.patch
+      - name: Build and test baseline and candidate
+        run: bash knight/scripts/verify.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: verified-candidate
+          path: candidate/
+          if-no-files-found: error
